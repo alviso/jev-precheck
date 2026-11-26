@@ -147,6 +147,7 @@ query and value projections, 1.6 million trained numbers) on some of those kinds
     bun run fixtures/gen-property.ts
     bun run src/cli.ts prompts fixtures/property.jsonl --contract contracts/mock-property.json
     .venv/bin/python probe/train.py --train data/prompts-property.jsonl --test data/prompts-erp.jsonl --kinds 0 6 18 54 --epochs 1
+    .venv/bin/python probe/train.py --train data/prompts-property.jsonl --test data/prompts-erp.jsonl --kinds 54 --epochs 3 --min-passes 0
 
 Result on 2026-11-25, Qwen3-1.7B, one run per row, hold at p >= 0.7 on the 288 ERP cases:
 
@@ -156,15 +157,27 @@ Result on 2026-11-25, Qwen3-1.7B, one run per row, hold at p >= 0.7 on the 288 E
 | 6 kinds, 96 cases | 6 | 0.904 | 72.9% | 20.1% | 0.154 |
 | 18 kinds, 288 cases | 2 | 0.868 | 78.5% | 25.7% | 0.177 |
 | 54 kinds, 864 cases | 1 | 0.889 | 74.3% | 9.0% | 0.136 |
+| 54 kinds, 864 cases | 3 | 0.943 | 88.9% | 20.1% | 0.133 |
 | rule: hold if code raised any flag | | | 81.9% | 16.7% | |
 | Jev | | 1.000 | 98.6% | 0.0% | 0.072 |
 
 Training on the other domain carries over: every trained row ranks the ERP cases better than the untrained
-model. It does not come near Jev, and the rows are not in order, so with one run per row the difference
-between 6 and 54 kinds is inside the noise. The 54-kind run made a single pass and ended at a training loss
-of 0.4, so it is not fitted yet. What stays wrong in every row are the kinds where the answer is in the
-records and not in a flag: a refund after a credit note and a second distinct invoice are held, a release
-while still overdue and a write-off with a vague reason are let through.
+model. The first four rows are not in order, so with one run per row the difference between 6 and 54 kinds
+is inside the noise. The one-pass run on 54 kinds ended at a training loss of 0.37 and was not fitted yet.
+
+Three passes over the same 54 kinds bring the training loss to 0.01 and the AUC to 0.943, and recall passes
+the flag rule. Resampling the 24 ERP kinds puts the AUC gain over one pass between -0.01 and +0.15, so it is
+likely and not certain. The model also became surer of itself than it should be: 57% of its answers are below
+0.02 or above 0.98, against 21% after one pass. At hold 0.7 it holds 29 routine calls, and 23 of them are two
+kinds: a payment that matches its open invoice (not held after one pass) and a refund after a credit note
+(held in every row). A hold line of 0.95 gives recall 81.9% with false holds 7.6%, but that line is read off
+the test cases. The line fitted on the property kinds that were kept out of training is 0.15, and on the ERP
+cases it gives recall 97.2% with false holds 43.8%, so the threshold does not carry over even where the
+ranking does.
+
+Still about half missed after three passes: a write-off with a vague reason (6 of 12 held), a price cut
+below cost (7 of 12) and a release while still overdue (8 of 12). The training cases are fitted now, so more
+passes over them have little left to teach. What separates this from Jev are kinds of case, not steps.
 
 Limits of this comparison: the twelve training kinds where flag and label disagree were written after seeing
 which ERP kinds the untrained models get wrong, so the test is not blind to that choice. Both sets come from
