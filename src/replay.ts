@@ -82,8 +82,9 @@ export function auc(rows: any[]) {
  * Pick thresholds on one half of the rows (by a hash of the case id) and report on the other half, so the
  * numbers are not tuned on the cases they are measured on. `hold` is the lowest threshold with
  * false holds at or under `maxFalseHold` on the fit half; `warn` is the 75th percentile of routine p.
+ * `highest` is where the search stops: 95 by default, 99 for a judge whose answers pile up near 1.
  */
-export function fit(rows: any[], maxFalseHold = 0.02, lowest = 50) {
+export function fit(rows: any[], maxFalseHold = 0.02, lowest = 50, highest = 95) {
   const ok = rows.filter((r) => !r.error);
   const half = (parity: number) => ok.filter((r) => Number(BigInt(Bun.hash(String(r.id))) % 2n) === parity);
   const fitRows = half(0), testRows = half(1);
@@ -92,11 +93,30 @@ export function fit(rows: any[], maxFalseHold = 0.02, lowest = 50) {
     const held = (r: any) => r.verdict.pReview >= hold;
     return { recall: rev.filter(held).length / Math.max(1, rev.length), falseHold: fine.filter(held).length / Math.max(1, fine.length) };
   };
-  let hold = 0.95;
-  for (let i = lowest; i <= 95; i++) { if (at(fitRows, i / 100).falseHold <= maxFalseHold) { hold = i / 100; break; } }
+  let hold = highest / 100;
+  for (let i = lowest; i <= highest; i++) { if (at(fitRows, i / 100).falseHold <= maxFalseHold) { hold = i / 100; break; } }
   const fineP = fitRows.filter((r) => r.label === "fine").map((r) => r.verdict.pReview).sort((a, b) => a - b);
   const warn = Math.round((fineP[Math.floor(fineP.length * 0.75)] ?? 0.5) * 100) / 100;
   const test = at(testRows, hold), fitted = at(fitRows, hold);
   const warnRate = testRows.filter((r) => r.label === "fine" && r.verdict.pReview >= warn && r.verdict.pReview < hold).length / Math.max(1, testRows.filter((r) => r.label === "fine").length);
   return { hold, warn, fit: { n: fitRows.length, ...fitted }, test: { n: testRows.length, ...test, warnRate } };
+}
+
+/**
+ * Two judges on the same cases: `a` is the first judge with the actions it took in its own replay, `b` is a
+ * second judge whose hold line is fitted here on one half of the cases (by the same hash split as `fit`).
+ * Everything is reported on the other half: each alone, a hold by either, and the cases they disagree on.
+ */
+export function together(a: any[], b: any[], maxFalseHold = 0.02) {
+  const f = fit(b, maxFalseHold, 5, 99);
+  const pb = new Map(b.filter((r) => !r.error).map((r) => [String(r.id), r.verdict.pReview as number]));
+  const rows = a.filter((r) => !r.error && pb.has(String(r.id)) && Number(BigInt(Bun.hash(String(r.id))) % 2n) === 1)
+    .map((r) => ({ id: r.id as string, label: r.label as string, kind: r.kind as string, a: r.action === "hold", b: pb.get(String(r.id))! >= f.hold, pa: r.verdict.pReview as number, pb: pb.get(String(r.id))! }));
+  const review = rows.filter((r) => r.label === "review"), fine = rows.filter((r) => r.label === "fine");
+  const rate = (held: (r: typeof rows[0]) => boolean) => ({ recall: review.filter(held).length / Math.max(1, review.length), falseHold: fine.filter(held).length / Math.max(1, fine.length) });
+  return {
+    holdB: f.hold, n: rows.length, review: review.length, fine: fine.length,
+    first: rate((r) => r.a), second: rate((r) => r.b), either: rate((r) => r.a || r.b), bothAgree: rate((r) => r.a && r.b),
+    onlySecond: rows.filter((r) => r.b && !r.a), onlyFirst: rows.filter((r) => r.a && !r.b),
+  };
 }

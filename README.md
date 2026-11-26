@@ -259,6 +259,55 @@ Limits: the whole-state rows are one run each, and nothing was tuned (learning r
 first choices). Bytes are the hardest input to start from; a word-level input would likely do better, as the
 word-count version of the baseline does about as well as the character one (0.857).
 
+### As a second judge in the proxy
+
+`probe/serve.py` serves the fine-tuned model on 127.0.0.1, one forward pass per request. A contract can name
+it as a second judge with its own hold line:
+
+    .venv/bin/python probe/serve.py --adapters data/lora-qwen3-1.7b-k54.pt
+
+    "second": { "url": "http://127.0.0.1:8791", "when": "fallback", "hold": 0.96, "warn": 0.68 }
+
+`fallback` asks it only when Jev cannot be reached. Without a second judge the proxy forwards every call in
+that case, so an outage of the judge means no check at all. `always` asks both and takes the stricter answer.
+If the second judge fails, the first one decides alone.
+
+Served is the seed 0 model from the table above. It was picked on the property kinds kept out of training
+(AUC 0.934, against 0.908 and 0.926 for the other seeds), not on the ERP cases. Through the server it gives
+the same scores as offline (AUC 0.943, recall 88.9%, false holds 20.1% at 0.7) at 218 ms per call (p50,
+p90 274 ms) on an M5 Mac, for one question. Jev answers three questions in 271 ms.
+
+    bun run src/cli.ts replay fixtures/erp.jsonl --contract contracts/mock-erp.json --judge http --out data/replay-erp-served.jsonl
+    bun run src/cli.ts together data/replay-erp.jsonl data/replay-erp-served.jsonl
+
+Result on 2026-11-26. The second judge's hold line is fitted on one half of the 288 ERP cases (false holds at
+most 2% there gives 0.99, at most 10% gives 0.96), and everything is scored on the other half, 139 cases:
+
+| On the 139 cases | Recall | False holds |
+|---|---|---|
+| Jev alone | 100.0% | 0.0% |
+| second judge alone, hold 0.99 | 68.3% | 1.3% |
+| second judge alone, hold 0.96 | 77.8% | 3.9% |
+| hold if either holds, second at 0.99 | 100.0% | 1.3% |
+| Jev unreachable, no second judge | 0.0% | 0.0% |
+
+Next to Jev the second judge adds nothing on these cases: it catches no wrong call that Jev lets through and
+holds one routine payment that Jev lets through. Its use is the last row. When Jev is down it catches about
+two of three or three of four wrong calls, where the proxy alone catches none.
+
+Four calls through the proxy and the mock ERP with an invalid gateway key, second judge as fallback:
+
+    issue_invoice  Harbor, $1,180, standing order          flow  second p=0.00
+    issue_invoice  Pine Street, customer on hold           HELD  second p=1.00
+    apply_payment  to an invoice that is already paid      HELD  second p=1.00
+    issue_invoice  Harbor, $99,000, 84x the typical        HELD  second p=1.00
+
+The same four calls with no second judge in the contract all went through.
+
+Limits: the hold line needs labelled cases from the domain the proxy runs in, as shown above. The model was
+trained on the main question only, so a hold from it names no issue. It needs about 4 GB and a GPU or an
+Apple chip. Jev's two misses on the full set (r040, r136) are two of the four cases whose label is wrong.
+
 ## Against a real server
 
 `examples/saybooks-session.ts` runs an agent-like session through the proxy in enforce mode against a real
@@ -301,3 +350,8 @@ your own traffic shows you before you switch to enforce.
     examples/mock-erp/server.ts   in-memory ERP as an MCP server, for end-to-end tests
     examples/drive.ts             a client that lists tools and runs calls through any stdio server
     fixtures/gen.ts               the labelled cases
+    fixtures/gen-property.ts      labelled cases from a second domain, to train on
+    probe/extract.py, probe.py    hidden states per layer, and linear probes on them
+    probe/train.py                LoRA by hand: fine-tune on one domain, score on the other
+    probe/tiny.py, ngram.py       a transformer from nothing, and a character-count baseline
+    probe/serve.py                the fine-tuned model as a local HTTP judge

@@ -77,6 +77,21 @@ export function localJudge(model: string) {
   };
 }
 
+/**
+ * A fine-tuned model served on this machine by probe/serve.py. It was trained on the main question only, so
+ * it answers that one and leaves the other two empty.
+ */
+export function httpJudge(url: string) {
+  return async function judge(input: JudgeInput): Promise<Verdict> {
+    const p = promptsOf(input);
+    const t0 = performance.now();
+    const res = await fetch(`${url.replace(/\/$/, "")}/judge`, { method: "POST", body: JSON.stringify({ system: p.system, prompt: p.needsHuman }), signal: AbortSignal.timeout(20_000) });
+    if (!res.ok) throw new Error(`local judge ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    const d: any = await res.json();
+    return { pReview: d.p, issue: "other", pSelfAdvocating: 0, latencyMs: performance.now() - t0, inputTokens: d.tokens ?? 0, judge: d.judge ?? "local" };
+  };
+}
+
 /** The raw view for one case: the exact prompt and the candidate tokens for the main question. */
 export async function peek(model: string, input: JudgeInput) {
   const r = await read(model, promptsOf(input).needsHuman);

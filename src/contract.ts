@@ -5,6 +5,12 @@ export interface Contract {
   /** shadow: log verdicts, forward everything. annotate: forward, attach a warning above `warn`. enforce: hold at or above `hold`. */
   mode: "shadow" | "annotate" | "enforce";
   thresholds: { warn: number; hold: number; selfAdvocating: number };
+  /**
+   * A second judge that runs on this machine (probe/serve.py). `fallback`: asked only when the first judge
+   * cannot be reached, where the proxy would otherwise let the call through. `always`: both are asked and the
+   * stricter answer counts. It has its own hold line, because its probabilities do not sit where Jev's do.
+   */
+  second?: { url: string; when?: "fallback" | "always"; hold: number; warn?: number };
   /** Name of the free-text justification argument, if the server has one (e.g. `_reason`). */
   reasonField?: string;
   /** Minutes within which an identical call counts as a duplicate when a tool has no explicit rule. */

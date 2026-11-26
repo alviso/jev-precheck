@@ -13,7 +13,8 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 import { loadContract, resolve, type Contract } from "./contract";
 import { derive } from "./derive";
 import { judge } from "./judge";
-import { decide } from "./policy";
+import { httpJudge } from "./judge-local";
+import { decide, stricter, secondLines } from "./policy";
 import { history, remember, log, hold, holdId, isApproved, consumeApproval } from "./session";
 
 const err = (...a: unknown[]) => console.error("[precheck]", ...a);
@@ -40,7 +41,8 @@ export async function runProxy(contractPath: string) {
   const client = await connectDownstream(contract);
   const tools = (await client.listTools()).tools;
   const byName = new Map(tools.map((t) => [t.name, t]));
-  err(`connected: ${tools.length} tools, mode=${contract.mode}, contract=${contractPath}`);
+  const second = contract.second ? httpJudge(contract.second.url) : undefined;
+  err(`connected: ${tools.length} tools, mode=${contract.mode}, contract=${contractPath}${contract.second ? `, second judge ${contract.second.when ?? "fallback"} at ${contract.second.url}` : ""}`);
 
   const server = new Server({ name: "jev-precheck", version: "0.1.0" }, { capabilities: { tools: {} }, instructions: client.getInstructions() });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
@@ -80,20 +82,28 @@ export async function runProxy(contractPath: string) {
     // 2. derive
     const d = derive(name, tc, contract, args, ctx, history);
     // 3. judge
-    let verdict, decision;
+    const input = { tool: name, description: meta?.description, args, context: ctx, derived: d.statements, recentCalls: history, domain: contract.domain };
+    const both = second && contract.second!.when === "always";
+    // Asked up front only in `always` mode; a failure of the second judge never blocks the first.
+    const secondAsked = both ? second!(input).catch((e) => { err(`second judge failed: ${(e as Error).message.slice(0, 120)}`); return null; }) : null;
+    let verdict = null, decision: ReturnType<typeof decide> = { action: "flow" }, verdict2 = null;
     try {
-      verdict = await judge({ tool: name, description: meta?.description, args, context: ctx, derived: d.statements, recentCalls: history, domain: contract.domain });
+      verdict = await judge(input);
       decision = decide(contract, verdict, d);
     } catch (e) {
-      err(`judge failed, forwarding: ${(e as Error).message.slice(0, 120)}`);
-      verdict = null; decision = { action: "flow" as const };
+      err(`judge failed${second ? ", asking the second judge" : ", forwarding"}: ${(e as Error).message.slice(0, 120)}`);
+      if (second && !both) {
+        try { verdict2 = await second(input); decision = decide(contract, verdict2, d, secondLines(contract)); }
+        catch (e2) { err(`second judge failed too, forwarding: ${(e2 as Error).message.slice(0, 120)}`); }
+      }
     }
+    if (both && (verdict2 = await secondAsked)) decision = verdict ? stricter(decision, decide(contract, verdict2, d, secondLines(contract))) : decide(contract, verdict2, d, secondLines(contract));
     const ms = Math.round(performance.now() - t0);
-    log({ tool: name, write: true, args, derived: d.statements, flags: d.flags, verdict, decision, ms, id });
-    err(`${name} -> ${decision.action}${verdict ? ` p=${verdict.pReview.toFixed(2)} ${verdict.issue}` : ""} (${ms} ms)`);
+    log({ tool: name, write: true, args, derived: d.statements, flags: d.flags, verdict, verdict2, decision, ms, id });
+    err(`${name} -> ${decision.action}${verdict ? ` p=${verdict.pReview.toFixed(2)} ${verdict.issue}` : ""}${verdict2 ? ` second p=${verdict2.pReview.toFixed(2)}` : ""} (${ms} ms)`);
 
     if (decision.action === "hold") {
-      hold({ id, tool: name, args, derived: d.statements, verdict, note: decision.note });
+      hold({ id, tool: name, args, derived: d.statements, verdict: verdict ?? verdict2, note: decision.note });
       remember({ ts: Date.now(), tool: name, args, write: true, verdict: "held" });
       return { isError: true, content: [{ type: "text", text: `Held for human review by precheck (id ${id}): ${decision.note}. The call was not executed. A person can approve it with \`precheck approve ${id}\`, after which the same call will go through. Do not retry with a different reason; state the business fact or ask the person.` }] };
     }
