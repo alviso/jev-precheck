@@ -203,6 +203,62 @@ which ERP kinds the untrained models get wrong, so the test is not blind to that
 the same author and the same derive rules. Four ERP cases labelled "payer is not invoice customer" (r040,
 r064, r136, r232) have the same customer on both sides.
 
+### From nothing
+
+`probe/tiny.py` is a transformer written out by hand (attention as matrix products, 4 blocks, 4 heads, width
+128, about a million numbers) and trained from random starting values. It has read nothing before the
+training cases. Its input is the state as raw bytes, one token per byte, and it answers with a YES or NO
+token of its own. `probe/ngram.py` is the floor to compare it with: count runs of one to five characters and
+fit a logistic regression on the counts.
+
+    bun run fixtures/gen-property.ts 160 data/property-big.jsonl
+    bun run src/cli.ts prompts data/property-big.jsonl --contract contracts/mock-property.json
+    .venv/bin/python probe/ngram.py --train data/prompts-property.jsonl --test data/prompts-erp.jsonl --part derived
+    .venv/bin/python probe/tiny.py --train data/prompts-property.jsonl --test data/prompts-erp.jsonl
+    .venv/bin/python probe/tiny.py --train data/prompts-property-big.jsonl --test data/prompts-erp.jsonl --steps 4000 --lm 1
+
+Result on 2026-11-26. Everything is trained on the same 54 property kinds as above and scored on the 288 ERP
+cases. AUC only, because none of the from-nothing models has a usable hold line.
+
+| Model | Input | Trained cases | AUC on trained cases | AUC on the ERP cases |
+|---|---|---|---|---|
+| character counts, logistic regression | whole state | 864 | 1.000 | 0.862 |
+| character counts, logistic regression | derived statements | 864 | 0.999 | 0.903 |
+| tiny transformer | whole state | 864 | 1.000 | 0.521 |
+| tiny transformer, also predicts every next byte | whole state | 864 | 1.000 | 0.530 |
+| tiny transformer | whole state | 8,640 | 1.000 | 0.530 |
+| tiny transformer, also predicts every next byte | whole state | 8,640 | 1.000 | 0.502 |
+| tiny transformer, three seeds | derived statements | 864 | 0.999 | 0.637, 0.612, 0.698 |
+| tiny transformer | derived statements | 8,640 | 0.999 | 0.611 |
+| one block, width 32 (34,240 numbers), three seeds | derived statements | 864 | 0.998 | 0.656, 0.602, 0.540 |
+| Qwen3-1.7B, untrained | prompt | 0 | | 0.839 |
+| Qwen3-1.7B, LoRA, three passes, three seeds | prompt | 864 | | 0.943, 0.959, 0.956 |
+| Jev | | | | 1.000 |
+
+The transformer learns the training cases perfectly in every setup and carries nothing to the other domain
+when it reads the whole state: 0.50 to 0.53 is a coin flip. Ten times the cases of the same kinds change
+nothing, which says again that the kind is the unit and not the case. Predicting every next byte of 1 MB of
+states changes nothing either. Fed only the derived statements it gets to 0.61 to 0.70, and a model twenty-five
+times smaller does no better.
+
+Counting does far better than the transformer, on the same input and the same cases. A likely reason, not
+tested: a model that can only
+add up weights for short runs of characters has few ways to fit the training cases, and the way it finds is
+the wording of the derived statements, which both domains share. The transformer has many ways to fit 54
+kinds, and nothing in 864 cases tells it which of them holds elsewhere.
+
+The counting row also changes how to read the fine-tune above. Counts over the derived statements reach
+0.903, more than the untrained Qwen (0.839) and the one-pass fine-tune (0.889). So most of what any model
+here scores on the ERP cases is in statements that code already computed. What the fine-tuned model adds, to
+about 0.95, shows in two kinds where the answer is in the records: a release while still overdue (mean p
+0.30 from counts, 0.79 to 0.99 fine-tuned) and a payer that is not the invoice customer (0.28 against 0.81
+to 0.97). The large model also makes a mistake that counting does not: it holds a refund after a credit note,
+trained or not.
+
+Limits: the whole-state rows are one run each, and nothing was tuned (learning rate, dropout and size are
+first choices). Bytes are the hardest input to start from; a word-level input would likely do better, as the
+word-count version of the baseline does about as well as the character one (0.857).
+
 ## Against a real server
 
 `examples/saybooks-session.ts` runs an agent-like session through the proxy in enforce mode against a real
