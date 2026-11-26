@@ -110,6 +110,33 @@ cost, a write-off with no reason, a refund with nothing to draw on, a receipt wi
 still overdue). In 38 of the 99 wrong calls it answered "no" to, the issue question on the same state still named
 a problem, and it named none on any routine call.
 
+### What is readable inside the model
+
+`probe/` looks one step earlier than the answer token. `extract.py` runs each case through a Hugging Face
+model once and keeps the hidden state after every layer at the last prompt position. `probe.py` fits a
+linear probe per layer from that vector to the label and scores it on cases it was not fitted on.
+
+    uv venv .venv && uv pip install --python .venv/bin/python torch transformers numpy scikit-learn
+    bun run src/cli.ts prompts fixtures/erp.jsonl --contract contracts/mock-erp.json
+    .venv/bin/python probe/extract.py data/prompts-erp.jsonl --model Qwen/Qwen3-1.7B
+    .venv/bin/python probe/probe.py data/hidden-qwen3-1.7b-needsHuman.npz
+
+Result on 2026-11-25, Qwen3-1.7B (28 layers, width 2048), untrained, AUC on the 288 cases:
+
+| | AUC |
+|---|---|
+| What the model says at the output | 0.839 (recall 71.5%, false holds 16.7% at 0.7) |
+| Probe, every kind of case on both sides of the split | 0.88 to 0.98 at every layer from the first |
+| The same probe on coin-flip labels per kind | 0.90 to 0.97 |
+| Probe on kinds it never saw, layers 1 to 15 | 0.14 to 0.28, worse than a coin |
+| Probe on kinds it never saw, layers 19 to 25 | 0.70 to 0.73 |
+| Difference of class means on kinds it never saw, layers 19 to 25 | 0.77 to 0.79 |
+
+The split by case says nothing here: a probe scores the same on labels made up per kind, so it is telling
+the 24 kinds apart. On kinds it never saw, the early layers are worse than a coin, the signal appears
+between layers 16 and 19, and the probe stays below what the model already says at its output. The simpler
+the probe, the better it carried over.
+
 ## Against a real server
 
 `examples/saybooks-session.ts` runs an agent-like session through the proxy in enforce mode against a real

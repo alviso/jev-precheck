@@ -12,9 +12,14 @@ const TOP = 20; // how many candidate tokens Ollama returns for the position; th
 
 export interface Read { prompt: string; top: { token: string; p: number }[]; promptTokens: number; cachedTokens: number; ms: number }
 
-/** One forward pass, one token out. The state comes first so the three questions about a case share a cached prefix. */
-async function read(model: string, state: unknown, question: string): Promise<Read> {
-  const prompt = `STATE\n${JSON.stringify(state, null, 1)}\n\n${question}`;
+/** The exact texts a local model sees. The state comes first so the three questions about a case share a cached prefix. */
+export function promptsOf(input: JudgeInput) {
+  const state = `STATE\n${JSON.stringify(stateOf(input), null, 1)}\n\n`;
+  return { system: SYSTEM, needsHuman: state + booleanText(QUESTIONS.needsHuman), issue: state + choiceText(QUESTIONS.issue), selfAdvocating: state + booleanText(QUESTIONS.selfAdvocating) };
+}
+
+/** One forward pass, one token out. */
+async function read(model: string, prompt: string): Promise<Read> {
   const t0 = performance.now();
   const res = await fetch(`${HOST}/api/chat`, {
     method: "POST",
@@ -57,10 +62,10 @@ function choiceText(q: { instructions: string; criteria: Record<string, string> 
 
 export function localJudge(model: string) {
   return async function judge(input: JudgeInput): Promise<Verdict> {
-    const state = stateOf(input);
-    const need = await read(model, state, booleanText(QUESTIONS.needsHuman));
-    const issue = await read(model, state, choiceText(QUESTIONS.issue));
-    const adv = await read(model, state, booleanText(QUESTIONS.selfAdvocating));
+    const p = promptsOf(input);
+    const need = await read(model, p.needsHuman);
+    const issue = await read(model, p.issue);
+    const adv = await read(model, p.selfAdvocating);
     const options = Object.keys(QUESTIONS.issue.criteria);
     const best = options.map((name, i) => ({ name, p: massOn(issue.top, LETTERS[i]!.toLowerCase()) })).sort((a, b) => b.p - a.p)[0]!;
     const n = yesNo(need.top);
@@ -74,6 +79,6 @@ export function localJudge(model: string) {
 
 /** The raw view for one case: the exact prompt and the candidate tokens for the main question. */
 export async function peek(model: string, input: JudgeInput) {
-  const r = await read(model, stateOf(input), booleanText(QUESTIONS.needsHuman));
+  const r = await read(model, promptsOf(input).needsHuman);
   return { ...r, ...yesNo(r.top) };
 }

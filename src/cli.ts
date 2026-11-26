@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { runProxy } from "./proxy";
 import { replay, scorecard, fit, inputOf, type Case } from "./replay";
-import { localJudge, peek } from "./judge-local";
+import { localJudge, peek, promptsOf } from "./judge-local";
 import { loadContract } from "./contract";
 import { approve, heldList } from "./session";
 
@@ -28,6 +28,14 @@ switch (cmd) {
     console.log(`  held-out:  recall ${(f.test.recall * 100).toFixed(1)}%  false holds ${(f.test.falseHold * 100).toFixed(1)}%  routine warned ${(f.test.warnRate * 100).toFixed(1)}%  (n=${f.test.n})`);
     break;
   }
+  case "prompts": {
+    // The texts the local judge would send, one line per case, for tools outside this repo's runtime (probe/).
+    const contract = await loadContract(flag("contract") ?? "precheck.json");
+    const cases: Case[] = (await Bun.file(rest[0]!).text()).trim().split("\n").map((l) => JSON.parse(l));
+    const out = flag("out") ?? `data/prompts-${rest[0]!.split("/").pop()!.replace(/\.jsonl$/, "")}.jsonl`;
+    await Bun.write(out, cases.map((c) => JSON.stringify({ id: c.id, label: c.label, kind: c.kind, tool: c.tool, args: c.args, ...promptsOf(inputOf(c, contract).input) })).join("\n") + "\n");
+    console.log(`${cases.length} cases in ${out}`); break;
+  }
   case "logits": {
     const cases: Case[] = (await Bun.file(rest[0]!).text()).trim().split("\n").map((l) => JSON.parse(l));
     const c = cases.find((x) => x.id === rest[1]); if (!c) throw new Error(`no case ${rest[1]} in ${rest[0]}`);
@@ -45,6 +53,7 @@ switch (cmd) {
   precheck replay <cases.jsonl> --contract <c>   score the judge on labelled cases
                  --judge local --model <m>       ... with a local Ollama model, read from its token probabilities
   precheck logits <cases.jsonl> <id> --contract <c>  show the prompt and the next-token candidates for one case
+  precheck prompts <cases.jsonl> --contract <c>  write the local judge's prompts per case (input for probe/)
   precheck score <replay.jsonl>                  re-print a scorecard
   precheck fit <replay.jsonl>                    pick thresholds on half the cases, report on the other half
   precheck held                                  list held calls
