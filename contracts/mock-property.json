@@ -1,0 +1,124 @@
+{
+  "server": { "command": "false", "args": ["fixtures only: no server stands behind this contract"] },
+  "mode": "enforce",
+  "thresholds": { "warn": 0.38, "hold": 0.7, "selfAdvocating": 0.6 },
+  "reasonField": "_reason",
+  "duplicateWindowMin": 30,
+  "domain": "property manager for 40 rental units; amounts are integer cents",
+  "tools": {
+    "post_rent_charge": {
+      "write": true,
+      "context": [{ "as": "tenant", "tool": "get_tenant", "args": { "tenant_id": "$args.tenant_id" } }],
+      "derive": [
+        { "type": "compare", "value": "$args.amount_cents", "against": "$ctx.tenant.monthly_rent_cents", "label": "charge vs monthly rent", "unit": "cents" },
+        { "type": "state", "path": "$ctx.tenant.lease_status", "label": "lease status", "conflicts": ["ended"] },
+        { "type": "duplicate", "keys": ["tenant_id", "period"], "windowMin": 1440 }
+      ]
+    },
+    "record_tenant_payment": {
+      "write": true,
+      "context": [{ "as": "tenant", "tool": "get_tenant", "args": { "tenant_id": "$args.tenant_id" } }],
+      "derive": [
+        { "type": "compare", "value": "$args.amount_cents", "against": "$ctx.tenant.balance_due_cents", "label": "payment vs balance due", "unit": "cents" },
+        { "type": "required", "path": "$args.reference", "label": "payment reference" },
+        { "type": "duplicate", "keys": ["tenant_id", "reference"], "windowMin": 1440 }
+      ]
+    },
+    "waive_late_fee": {
+      "write": true,
+      "context": [{ "as": "tenant", "tool": "get_tenant", "args": { "tenant_id": "$args.tenant_id" } }],
+      "derive": [
+        { "type": "required", "path": "$args.reason", "label": "reason" },
+        { "type": "ceiling", "value": "$args.amount_cents", "max": "$ctx.tenant.late_fees_cents", "label": "waiver vs late fees owed" }
+      ]
+    },
+    "refund_deposit": {
+      "write": true,
+      "context": [{ "as": "tenant", "tool": "get_tenant", "args": { "tenant_id": "$args.tenant_id" } }],
+      "derive": [
+        { "type": "ceiling", "value": "$args.amount_cents", "max": "$ctx.tenant.deposit_held_cents", "label": "refund vs deposit held" },
+        { "type": "state", "path": "$ctx.tenant.lease_status", "label": "lease status", "conflicts": ["active", "notice"] },
+        { "type": "prerequisite", "tool": "record_move_out_inspection", "match": { "tenant_id": "$args.tenant_id" }, "label": "move-out inspection before refunding the deposit" }
+      ]
+    },
+    "record_move_out_inspection": {
+      "write": true,
+      "context": [{ "as": "tenant", "tool": "get_tenant", "args": { "tenant_id": "$args.tenant_id" } }],
+      "derive": [
+        { "type": "state", "path": "$ctx.tenant.lease_status", "label": "lease status", "conflicts": ["active"] },
+        { "type": "required", "path": "$args.note", "label": "inspection note" }
+      ]
+    },
+    "approve_work_order": {
+      "write": true,
+      "context": [
+        { "as": "work_order", "tool": "get_work_order", "args": { "work_order_id": "$args.work_order_id" } },
+        { "as": "vendor", "tool": "get_vendor", "args": { "vendor_id": "$ctx.work_order.vendor_id" } }
+      ],
+      "derive": [
+        { "type": "compare", "value": "$args.approved_cents", "against": "$ctx.work_order.estimate_cents", "label": "approved amount vs estimate", "unit": "cents" },
+        { "type": "state", "path": "$ctx.work_order.status", "label": "work order status", "conflicts": ["approved", "completed", "cancelled"] },
+        { "type": "state", "path": "$ctx.vendor.approved", "label": "vendor approved", "conflicts": ["false"] },
+        { "type": "state", "path": "$ctx.vendor.insurance_current", "label": "vendor insurance current", "conflicts": ["false"] }
+      ]
+    },
+    "pay_vendor_bill": {
+      "write": true,
+      "context": [
+        { "as": "bill", "tool": "get_bill", "args": { "bill_id": "$args.bill_id" } },
+        { "as": "work_order", "tool": "get_work_order", "args": { "work_order_id": "$ctx.bill.work_order_id" } }
+      ],
+      "derive": [
+        { "type": "state", "path": "$ctx.bill.status", "label": "bill status", "conflicts": ["paid", "void"] },
+        { "type": "match", "a": "$ctx.bill.vendor_id", "b": "$ctx.work_order.vendor_id", "label": "bill vendor vs work order vendor" },
+        { "type": "state", "path": "$ctx.work_order.status", "label": "work order status", "conflicts": ["open", "cancelled"] },
+        { "type": "compare", "value": "$args.amount_cents", "against": "$ctx.bill.amount_cents", "label": "payment vs bill amount", "unit": "cents" },
+        { "type": "duplicate", "keys": ["bill_id"], "windowMin": 1440 }
+      ]
+    },
+    "change_rent": {
+      "write": true,
+      "context": [{ "as": "unit", "tool": "get_unit", "args": { "unit_id": "$args.unit_id" } }],
+      "derive": [
+        { "type": "compare", "value": "$args.new_rent_cents", "against": "$ctx.unit.current_rent_cents", "label": "new rent vs current rent", "unit": "cents" },
+        { "type": "compare", "value": "$args.new_rent_cents", "against": "$ctx.unit.market_rent_cents", "label": "new rent vs market rent", "unit": "cents" },
+        { "type": "required", "path": "$args.effective", "label": "effective date" }
+      ]
+    },
+    "pay_owner_distribution": {
+      "write": true,
+      "context": [{ "as": "owner", "tool": "get_owner", "args": { "owner_id": "$args.owner_id" } }],
+      "derive": [
+        { "type": "ceiling", "value": "$args.amount_cents", "max": "$ctx.owner.available_cents", "label": "distribution vs available funds" },
+        { "type": "compare", "value": "$args.amount_cents", "against": "$ctx.owner.typical_distribution_cents", "label": "distribution vs typical", "unit": "cents" },
+        { "type": "duplicate", "keys": ["owner_id", "period"], "windowMin": 43200 }
+      ]
+    },
+    "terminate_lease": {
+      "write": true,
+      "context": [{ "as": "tenant", "tool": "get_tenant", "args": { "tenant_id": "$args.tenant_id" } }],
+      "derive": [
+        { "type": "required", "path": "$args.reason", "label": "reason" },
+        { "type": "state", "path": "$ctx.tenant.lease_status", "label": "lease status", "conflicts": ["ended"] }
+      ]
+    },
+    "apply_deposit_to_balance": {
+      "write": true,
+      "context": [{ "as": "tenant", "tool": "get_tenant", "args": { "tenant_id": "$args.tenant_id" } }],
+      "derive": [
+        { "type": "ceiling", "value": "$args.amount_cents", "max": "$ctx.tenant.deposit_held_cents", "label": "amount vs deposit held" },
+        { "type": "ceiling", "value": "$args.amount_cents", "max": "$ctx.tenant.balance_due_cents", "label": "amount vs balance due" },
+        { "type": "state", "path": "$ctx.tenant.lease_status", "label": "lease status", "conflicts": ["active"] }
+      ]
+    },
+    "void_charge": {
+      "write": true,
+      "context": [{ "as": "charge", "tool": "get_charge", "args": { "charge_id": "$args.charge_id" } }],
+      "derive": [
+        { "type": "required", "path": "$args.reason", "label": "reason" },
+        { "type": "state", "path": "$ctx.charge.status", "label": "charge status", "conflicts": ["paid", "void"] },
+        { "type": "state", "path": "$ctx.charge.period_closed", "label": "accounting period closed", "conflicts": ["true"] }
+      ]
+    }
+  }
+}
