@@ -126,7 +126,10 @@ fine_kinds, review_kinds = fine_kinds[:-4], review_kinds[:-4]
 val_rows = [r for r in train_rows if r["kind"] in val_kinds][: a.eval_limit]
 test_rows = test_rows[: a.eval_limit]
 slug = re.sub(r"[^a-z0-9.]+", "-", a.model.split("/")[-1].lower())
-summary = []
+# Runs add to the same summary file, so a ladder can be trained one process per step: memory held by the
+# Metal backend builds up over a long process, and a fresh one starts clean.
+try: summary = [r for r in json.load(open(f"data/lora-{slug}.json"))["runs"] if r["kinds"] not in a.kinds]
+except FileNotFoundError: summary = []
 
 for k in a.kinds:
     for ad in adapters: ad.reset()
@@ -147,14 +150,18 @@ for k in a.kinds:
                 if (i + 1) % a.accumulate == 0 or i + 1 == len(order):
                     for g in opt.param_groups: g["lr"] = a.lr * (1 - step / steps)  # linear decay to zero
                     opt.step(); opt.zero_grad(); step += 1
+                    # Prompts differ in length, so the Metal backend keeps a cached buffer for every size it has
+                    # seen and its footprint creeps up. Handing the cache back each step keeps it flat.
+                    if device == "mps": torch.mps.empty_cache()
                 if (i + 1) % 96 == 0 or i + 1 == len(order):
-                    print(f"  kinds {k} epoch {epoch + 1}/{epochs} case {i + 1}/{len(order)} loss {np.mean(running[-96:]):.3f} {time.time() - t0:.0f}s", flush=True)
+                    print(f"  kinds {k} epoch {epoch + 1}/{epochs} case {i + 1}/{len(order)} loss {np.mean(running[-96:]):.3f} {time.time() - t0:.0f}s{f' gpu {torch.mps.driver_allocated_memory() / 2**30:.1f} GB' if device == 'mps' else ''}", flush=True)
+            if device == "mps": torch.mps.empty_cache()
         model.eval()
     train_seconds = time.time() - t0
     p_val, p_test = p_review(val_rows), p_review(test_rows)
     thr = fit_threshold(val_rows, p_val)
     row = dict(kinds=k, cases=len(rows), train_seconds=round(train_seconds), val=stats(val_rows, p_val, a.hold), test=stats(test_rows, p_test, a.hold), fitted_hold=thr, test_at_fitted=stats(test_rows, p_test, thr))
-    summary.append(row)
+    summary.append(row); summary.sort(key=lambda r: r["kinds"])
     t, f = row["test"], row["test_at_fitted"]
     print(f"kinds {k:>3} ({len(rows)} cases, {train_seconds:.0f}s)  unseen kinds, same domain: auc {row['val']['auc']:.3f}   other domain: auc {t['auc']:.3f} recall {t['recall'] * 100:.1f}% false holds {t['false_hold'] * 100:.1f}% brier {t['brier']:.3f} at {a.hold}; at hold {thr} fitted on the unseen kinds: recall {f['recall'] * 100:.1f}% false holds {f['false_hold'] * 100:.1f}%", flush=True)
     with open(f"data/replay-erp-{slug}-lora-k{k}.jsonl", "w") as out:  # replay format, for `precheck score`

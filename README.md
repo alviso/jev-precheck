@@ -137,6 +137,40 @@ the 24 kinds apart. On kinds it never saw, the early layers are worse than a coi
 between layers 16 and 19, and the probe stays below what the model already says at its output. The simpler
 the probe, the better it carried over.
 
+### Fine-tuned on another domain
+
+`fixtures/gen-property.ts` generates 992 labelled calls for a property manager: 62 kinds of case, twelve tools,
+none shared with the ERP set. `probe/train.py` fits LoRA adapters (written out in the script, rank 8 on the
+query and value projections, 1.6 million trained numbers) on some of those kinds and scores the result on the
+288 ERP cases, so neither the tools nor the kinds it is scored on were in training.
+
+    bun run fixtures/gen-property.ts
+    bun run src/cli.ts prompts fixtures/property.jsonl --contract contracts/mock-property.json
+    .venv/bin/python probe/train.py --train data/prompts-property.jsonl --test data/prompts-erp.jsonl --kinds 0 6 18 54 --epochs 1
+
+Result on 2026-11-25, Qwen3-1.7B, one run per row, hold at p >= 0.7 on the 288 ERP cases:
+
+| Trained on | Passes over a case | AUC | Recall | False holds | Brier |
+|---|---|---|---|---|---|
+| nothing | | 0.839 | 71.5% | 18.8% | 0.187 |
+| 6 kinds, 96 cases | 6 | 0.904 | 72.9% | 20.1% | 0.154 |
+| 18 kinds, 288 cases | 2 | 0.868 | 78.5% | 25.7% | 0.177 |
+| 54 kinds, 864 cases | 1 | 0.889 | 74.3% | 9.0% | 0.136 |
+| rule: hold if code raised any flag | | | 81.9% | 16.7% | |
+| Jev | | 1.000 | 98.6% | 0.0% | 0.072 |
+
+Training on the other domain carries over: every trained row ranks the ERP cases better than the untrained
+model. It does not come near Jev, and the rows are not in order, so with one run per row the difference
+between 6 and 54 kinds is inside the noise. The 54-kind run made a single pass and ended at a training loss
+of 0.4, so it is not fitted yet. What stays wrong in every row are the kinds where the answer is in the
+records and not in a flag: a refund after a credit note and a second distinct invoice are held, a release
+while still overdue and a write-off with a vague reason are let through.
+
+Limits of this comparison: the twelve training kinds where flag and label disagree were written after seeing
+which ERP kinds the untrained models get wrong, so the test is not blind to that choice. Both sets come from
+the same author and the same derive rules. Four ERP cases labelled "payer is not invoice customer" (r040,
+r064, r136, r232) have the same customer on both sides.
+
 ## Against a real server
 
 `examples/saybooks-session.ts` runs an agent-like session through the proxy in enforce mode against a real
