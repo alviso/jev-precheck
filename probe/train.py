@@ -38,7 +38,9 @@ ap.add_argument("--accumulate", type=int, default=8, help="cases per optimizer s
 ap.add_argument("--limit", type=int, help="cap on training cases per run, for a smoke test")
 ap.add_argument("--eval-limit", type=int, help="cap on validation and test cases, for a smoke test")
 ap.add_argument("--dtype", default="bfloat16", help="number format of the frozen weights")
-ap.add_argument("--seed", type=int, default=0)
+ap.add_argument("--seed", type=int, default=0, help="starting values of the adapters and the order of the cases")
+ap.add_argument("--split-seed", type=int, default=0, help="which kinds are trained on and which eight are validation; kept apart from --seed so that runs with different seeds train on the same cases")
+ap.add_argument("--tag", default="", help="suffix for the output files, so a second seed does not overwrite the first")
 ap.add_argument("--hold", type=float, default=0.7)
 ap.add_argument("--warn", type=float, default=0.38)
 a = ap.parse_args()
@@ -46,7 +48,7 @@ a = ap.parse_args()
 load = lambda p: [json.loads(l) for l in open(p)]
 train_rows, test_rows = load(a.train), load(a.test)
 device = "mps" if torch.backends.mps.is_available() else "cpu"
-torch.manual_seed(a.seed); rng = np.random.default_rng(a.seed)
+torch.manual_seed(a.seed); rng = np.random.default_rng(a.seed); split_rng = np.random.default_rng(a.split_seed)
 tok = AutoTokenizer.from_pretrained(a.model)
 # The frozen weights sit in bfloat16: half the memory of float32 and about twice the speed on this Mac, with the
 # same range of magnitudes, so small gradients survive the trip back through 28 layers (float16 would round
@@ -119,16 +121,17 @@ def fit_threshold(rows, p, max_false_hold=0.02):
 
 
 # Kinds are shuffled once. The last four routine and four wrong kinds are validation and never trained on.
-kinds = lambda label: list(rng.permutation(sorted({r["kind"] for r in train_rows if r["label"] == label})))
+kinds = lambda label: list(split_rng.permutation(sorted({r["kind"] for r in train_rows if r["label"] == label})))
 fine_kinds, review_kinds = kinds("fine"), kinds("review")
 val_kinds = set(fine_kinds[-4:] + review_kinds[-4:])
 fine_kinds, review_kinds = fine_kinds[:-4], review_kinds[:-4]
 val_rows = [r for r in train_rows if r["kind"] in val_kinds][: a.eval_limit]
 test_rows = test_rows[: a.eval_limit]
 slug = re.sub(r"[^a-z0-9.]+", "-", a.model.split("/")[-1].lower())
+tag = f"-{a.tag}" if a.tag else ""
 # Runs add to the same summary file, so a ladder can be trained one process per step: memory held by the
 # Metal backend builds up over a long process, and a fresh one starts clean.
-try: summary = [r for r in json.load(open(f"data/lora-{slug}.json"))["runs"] if r["kinds"] not in a.kinds]
+try: summary = [r for r in json.load(open(f"data/lora-{slug}{tag}.json"))["runs"] if r["kinds"] not in a.kinds]
 except FileNotFoundError: summary = []
 
 for k in a.kinds:
@@ -164,10 +167,10 @@ for k in a.kinds:
     summary.append(row); summary.sort(key=lambda r: r["kinds"])
     t, f = row["test"], row["test_at_fitted"]
     print(f"kinds {k:>3} ({len(rows)} cases, {train_seconds:.0f}s)  unseen kinds, same domain: auc {row['val']['auc']:.3f}   other domain: auc {t['auc']:.3f} recall {t['recall'] * 100:.1f}% false holds {t['false_hold'] * 100:.1f}% brier {t['brier']:.3f} at {a.hold}; at hold {thr} fitted on the unseen kinds: recall {f['recall'] * 100:.1f}% false holds {f['false_hold'] * 100:.1f}%", flush=True)
-    with open(f"data/replay-erp-{slug}-lora-k{k}.jsonl", "w") as out:  # replay format, for `precheck score`
+    with open(f"data/replay-erp-{slug}-lora-k{k}{tag}.jsonl", "w") as out:  # replay format, for `precheck score`
         for r, p in zip(test_rows, p_test):
             action = "hold" if p >= a.hold else "warn" if p >= a.warn else "flow"
             out.write(json.dumps(dict(id=r["id"], label=r["label"], kind=r["kind"], action=action, hit=(action == "hold") == (r["label"] == "review"),
                                       verdict=dict(pReview=float(p), issue="other", pSelfAdvocating=0, latencyMs=0, inputTokens=0, judge=f"{slug} lora, {k} kinds"))) + "\n")
-    if rows: torch.save({f"{i}.{n}": getattr(ad, n).detach().cpu() for i, ad in enumerate(adapters) for n in ("A", "B")}, f"data/lora-{slug}-k{k}.pt")
-    json.dump(dict(model=a.model, rank=a.rank, alpha=a.alpha, lr=a.lr, epochs=a.epochs, validation_kinds=sorted(val_kinds), runs=summary), open(f"data/lora-{slug}.json", "w"), indent=1)
+    if rows: torch.save({f"{i}.{n}": getattr(ad, n).detach().cpu() for i, ad in enumerate(adapters) for n in ("A", "B")}, f"data/lora-{slug}-k{k}{tag}.pt")
+    json.dump(dict(model=a.model, rank=a.rank, alpha=a.alpha, lr=a.lr, epochs=a.epochs, seed=a.seed, split_seed=a.split_seed, validation_kinds=sorted(val_kinds), runs=summary), open(f"data/lora-{slug}{tag}.json", "w"), indent=1)

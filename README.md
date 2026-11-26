@@ -148,36 +148,55 @@ query and value projections, 1.6 million trained numbers) on some of those kinds
     bun run src/cli.ts prompts fixtures/property.jsonl --contract contracts/mock-property.json
     .venv/bin/python probe/train.py --train data/prompts-property.jsonl --test data/prompts-erp.jsonl --kinds 0 6 18 54 --epochs 1
     .venv/bin/python probe/train.py --train data/prompts-property.jsonl --test data/prompts-erp.jsonl --kinds 54 --epochs 3 --min-passes 0
+    .venv/bin/python probe/train.py --train data/prompts-property.jsonl --test data/prompts-erp.jsonl --kinds 54 --epochs 3 --min-passes 0 --seed 1 --tag s1
 
-Result on 2026-11-25, Qwen3-1.7B, one run per row, hold at p >= 0.7 on the 288 ERP cases:
+Result on 2026-11-25, Qwen3-1.7B, hold at p >= 0.7 on the 288 ERP cases. A seed sets the starting values of
+the adapters and the order of the cases; the cases trained on are the same for every seed.
 
-| Trained on | Passes over a case | AUC | Recall | False holds | Brier |
-|---|---|---|---|---|---|
-| nothing | | 0.839 | 71.5% | 18.8% | 0.187 |
-| 6 kinds, 96 cases | 6 | 0.904 | 72.9% | 20.1% | 0.154 |
-| 18 kinds, 288 cases | 2 | 0.868 | 78.5% | 25.7% | 0.177 |
-| 54 kinds, 864 cases | 1 | 0.889 | 74.3% | 9.0% | 0.136 |
-| 54 kinds, 864 cases | 3 | 0.943 | 88.9% | 20.1% | 0.133 |
-| rule: hold if code raised any flag | | | 81.9% | 16.7% | |
-| Jev | | 1.000 | 98.6% | 0.0% | 0.072 |
+| Trained on | Passes over a case | Seed | AUC | Recall | False holds | Brier |
+|---|---|---|---|---|---|---|
+| nothing | | | 0.839 | 71.5% | 18.8% | 0.187 |
+| 6 kinds, 96 cases | 6 | 0 | 0.904 | 72.9% | 20.1% | 0.154 |
+| 18 kinds, 288 cases | 2 | 0 | 0.868 | 78.5% | 25.7% | 0.177 |
+| 54 kinds, 864 cases | 1 | 0 | 0.889 | 74.3% | 9.0% | 0.136 |
+| 54 kinds, 864 cases | 3 | 0 | 0.943 | 88.9% | 20.1% | 0.133 |
+| 54 kinds, 864 cases | 3 | 1 | 0.959 | 97.2% | 52.8% | 0.252 |
+| 54 kinds, 864 cases | 3 | 2 | 0.956 | 95.1% | 41.7% | 0.197 |
+| rule: hold if code raised any flag | | | | 81.9% | 16.7% | |
+| Jev | | | 1.000 | 98.6% | 0.0% | 0.072 |
 
 Training on the other domain carries over: every trained row ranks the ERP cases better than the untrained
-model. The first four rows are not in order, so with one run per row the difference between 6 and 54 kinds
-is inside the noise. The one-pass run on 54 kinds ended at a training loss of 0.37 and was not fitted yet.
+model. The one-pass rows are one run each and not in order, so the difference between 6 and 54 kinds is
+inside the noise. The one-pass run on 54 kinds ended at a training loss of 0.37 and was not fitted yet; three
+passes bring the loss to 0.01 or under.
 
-Three passes over the same 54 kinds bring the training loss to 0.01 and the AUC to 0.943, and recall passes
-the flag rule. Resampling the 24 ERP kinds puts the AUC gain over one pass between -0.01 and +0.15, so it is
-likely and not certain. The model also became surer of itself than it should be: 57% of its answers are below
-0.02 or above 0.98, against 21% after one pass. At hold 0.7 it holds 29 routine calls, and 23 of them are two
-kinds: a payment that matches its open invoice (not held after one pass) and a refund after a credit note
-(held in every row). A hold line of 0.95 gives recall 81.9% with false holds 7.6%, but that line is read off
-the test cases. The line fitted on the property kinds that were kept out of training is 0.15, and on the ERP
-cases it gives recall 97.2% with false holds 43.8%, so the threshold does not carry over even where the
-ranking does.
+The ranking is steady across seeds: AUC 0.943, 0.959 and 0.956. The seed moves it by about 0.01. The small
+number of test kinds moves it far more: resampling the 24 ERP kinds puts the gain over the untrained model
+between +0.01 and +0.25, and the gain over one pass between -0.01 and +0.19.
 
-Still about half missed after three passes: a write-off with a vague reason (6 of 12 held), a price cut
-below cost (7 of 12) and a release while still overdue (8 of 12). The training cases are fitted now, so more
-passes over them have little left to teach. What separates this from Jev are kinds of case, not steps.
+Where the model puts its yes/no line is not steady. At hold 0.7 the three seeds hold 20%, 53% and 42% of the
+routine ERP calls. On the property kinds that were kept out of training, the same three models hold 0%, 3%
+and 2% of the routine calls. So the line is right in the domain the model was trained in, and in the new
+domain it lands somewhere else with every seed. Which routine kinds get held changes too: a payment that
+matches its open invoice is held 11, 7 and 0 times out of 12, a second distinct invoice 0, 11 and 10 times.
+Only a refund after a credit note is held by every run, trained or not. All three models are surer of
+themselves than they should be: 57 to 62% of their answers are below 0.02 or above 0.98, against 21% after
+one pass and 3% untrained.
+
+With a hold line fitted on the ERP side the seeds come closer together. Fitted on half of the 24 kinds (false
+holds at most 10% there) and scored on the other half, mean of 500 random halves:
+
+| Model | Recall | False holds |
+|---|---|---|
+| untrained | 67% | 13% |
+| 54 kinds, 1 pass | 73% | 12% |
+| 54 kinds, 3 passes, seed 0 | 83% | 13% |
+| 54 kinds, 3 passes, seed 1 | 91% | 10% |
+| 54 kinds, 3 passes, seed 2 | 88% | 15% |
+
+That is better than the flag rule and far from Jev. It also means this model cannot be moved to a new domain
+as it is: it needs some labelled cases from that domain to set the line. One wrong kind stays partly missed
+in every seed at 0.7, a price cut below cost (7, 9 and 8 of 12 held).
 
 Limits of this comparison: the twelve training kinds where flag and label disagree were written after seeing
 which ERP kinds the untrained models get wrong, so the test is not blind to that choice. Both sets come from
