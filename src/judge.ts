@@ -2,9 +2,10 @@ import { experimental_evaluate } from "ai";
 import { gateway } from "@ai-sdk/gateway";
 import type { PastCall } from "./derive";
 
-export interface Verdict { pReview: number; issue: string; pSelfAdvocating: number; latencyMs: number; inputTokens: number }
+/** `judge` and `mass` are set by judges other than Jev: who answered, and how much of the next-token probability sat on the answer words. */
+export interface Verdict { pReview: number; issue: string; pSelfAdvocating: number; latencyMs: number; inputTokens: number; judge?: string; mass?: number }
 
-const QUESTIONS = {
+export const QUESTIONS = {
   needsHuman: {
     type: "boolean",
     instructions: {
@@ -43,13 +44,7 @@ const model = gateway.evaluationModel(process.env.JEV_MODEL_ID ?? "typesafe-ai/j
 export interface JudgeInput { tool: string; description?: string; args: any; context: any; derived: string[]; recentCalls: PastCall[]; domain?: string }
 
 export async function judge(input: JudgeInput): Promise<Verdict> {
-  const state = {
-    domain: input.domain,
-    call: { tool: input.tool, description: (input.description ?? "").slice(0, 400), args: input.args },
-    context: truncate(input.context),
-    derived: input.derived,
-    recentCalls: input.recentCalls.slice(-8).map((c) => ({ minutesAgo: Math.round((Date.now() - c.ts) / 60_000), tool: c.tool, args: compact(c.args) })),
-  };
+  const state = stateOf(input);
   const t0 = performance.now();
   const r = await experimental_evaluate({ model, state, questions: QUESTIONS });
   return {
@@ -58,6 +53,17 @@ export async function judge(input: JudgeInput): Promise<Verdict> {
     pSelfAdvocating: r.answers.selfAdvocating.probability,
     latencyMs: performance.now() - t0,
     inputTokens: r.usage?.inputTokens ?? 0,
+  };
+}
+
+/** The state every judge sees: the call, the fetched records, what code derived, and the recent calls. */
+export function stateOf(input: JudgeInput) {
+  return {
+    domain: input.domain,
+    call: { tool: input.tool, description: (input.description ?? "").slice(0, 400), args: input.args },
+    context: truncate(input.context),
+    derived: input.derived,
+    recentCalls: input.recentCalls.slice(-8).map((c) => ({ minutesAgo: Math.round((Date.now() - c.ts) / 60_000), tool: c.tool, args: compact(c.args) })),
   };
 }
 

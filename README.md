@@ -83,6 +83,33 @@ be incoherent fixtures: a payment whose reason said "ACH landed" while the metho
 residual justified by "customer closed after three notices". Those were bugs in the test data, found by the
 thing under test.
 
+## A local model as the judge
+
+The same replay can ask a local model through Ollama, with the same state and the same question wording.
+The model writes nothing. Each question is put so that the next token is the answer, generation stops after
+one token, and the hold probability is p(yes) / (p(yes) + p(no)) read from the model's token probabilities.
+
+    bun run src/cli.ts replay fixtures/erp.jsonl --contract contracts/mock-erp.json --judge local --model gemma4:e2b
+    bun run src/cli.ts logits fixtures/erp.jsonl r014 --contract contracts/mock-erp.json   # one case: prompt and token candidates
+
+Result on 2026-11-25, Gemma 4 E2B (5.1B parameters, Q4_K_M) as it ships, no training, hold at p >= 0.7:
+
+| | Gemma 4 E2B, untrained | Jev |
+|---|---|---|
+| Recall on wrong calls | 29.9% (43 of 144) | 98.6% |
+| False holds on routine calls | 0.0% | 0.0% |
+| Brier score | 0.319 | 0.072 |
+| AUC (ranking, no threshold) | 0.838 | 1.000 |
+| Latency per judged write, p50 | 1099 ms for three reads | 271 ms |
+
+No threshold rescues it: at 0.01 recall is 74% with 16% false holds. Yes and no together hold all of the
+next-token probability in every case, so the read is clean and the judgment is what is off. It holds four
+kinds (an invoice many times the typical, a credit above the invoice, most invoices to a customer on hold,
+most shipments of a draft order) and none of the other eight (duplicates, the wrong payer, a price below
+cost, a write-off with no reason, a refund with nothing to draw on, a receipt with no PO, a release while
+still overdue). In 38 of the 99 wrong calls it answered "no" to, the issue question on the same state still named
+a problem, and it named none on any routine call.
+
 ## Against a real server
 
 `examples/saybooks-session.ts` runs an agent-like session through the proxy in enforce mode against a real
@@ -118,6 +145,7 @@ your own traffic shows you before you switch to enforce.
     src/contract.ts  contract schema and `$args` / `$ctx` resolution
     src/derive.ts    the derivations, all in code
     src/judge.ts     the three Jev questions
+    src/judge-local.ts  the same questions put to a local model, answers read from token probabilities
     src/policy.ts    flow / warn / hold
     src/replay.ts    replay harness, scorecard, threshold fit
     src/cli.ts       proxy, replay, score, fit, held, approve

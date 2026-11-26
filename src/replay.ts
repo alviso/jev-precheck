@@ -1,13 +1,22 @@
 /** Score the judge on labelled cases without a server: context comes inline, history is simulated. */
-import { loadContract } from "./contract";
+import { loadContract, type Contract } from "./contract";
 import { derive, type PastCall } from "./derive";
-import { judge } from "./judge";
+import { judge as jev, type JudgeInput, type Verdict } from "./judge";
 import { decide } from "./policy";
 import { appendFileSync, writeFileSync } from "node:fs";
 
 export interface Case { id: string; label: "fine" | "review"; kind: string; tool: string; description?: string; args: any; context?: any; history?: { tool: string; args: any; minutesAgo: number; write?: boolean }[] }
 
-export async function replay(fixturePath: string, contractPath: string, opts: { concurrency?: number; limit?: number; out?: string } = {}) {
+/** What the judge is asked about one labelled case: derived comparisons from code, history rebuilt from minutesAgo. */
+export function inputOf(c: Case, contract: Contract, now = Date.now()) {
+  const history: PastCall[] = (c.history ?? []).map((h) => ({ ts: now - h.minutesAgo * 60_000, tool: h.tool, args: h.args, write: h.write ?? true }));
+  const d = derive(c.tool, contract.tools[c.tool], contract, c.args, c.context ?? {}, history, now);
+  const input: JudgeInput = { tool: c.tool, description: c.description, args: c.args, context: c.context ?? {}, derived: d.statements, recentCalls: history, domain: contract.domain };
+  return { input, d };
+}
+
+export async function replay(fixturePath: string, contractPath: string, opts: { concurrency?: number; limit?: number; out?: string; judge?: (input: JudgeInput) => Promise<Verdict> } = {}) {
+  const judge = opts.judge ?? jev;
   const contract = await loadContract(contractPath);
   contract.mode = "enforce";
   const cases: Case[] = (await Bun.file(fixturePath).text()).trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)).slice(0, opts.limit ?? Infinity);
@@ -18,11 +27,9 @@ export async function replay(fixturePath: string, contractPath: string, opts: { 
   async function worker() {
     while (i < cases.length) {
       const c = cases[i++]!;
-      const now = Date.now();
-      const history: PastCall[] = (c.history ?? []).map((h) => ({ ts: now - h.minutesAgo * 60_000, tool: h.tool, args: h.args, write: h.write ?? true }));
-      const d = derive(c.tool, contract.tools[c.tool], contract, c.args, c.context ?? {}, history, now);
+      const { input, d } = inputOf(c, contract);
       try {
-        const v = await judge({ tool: c.tool, description: c.description, args: c.args, context: c.context ?? {}, derived: d.statements, recentCalls: history, domain: contract.domain });
+        const v = await judge(input);
         const dec = decide(contract, v, d);
         const row = { ...c, context: undefined, history: undefined, derived: d.statements, flags: d.flags, verdict: v, action: dec.action, hit: (dec.action === "hold") === (c.label === "review") };
         results.push(row); appendFileSync(out, JSON.stringify(row) + "\n");
@@ -43,6 +50,8 @@ export function scorecard(results: any[]) {
   const brier = ok.reduce((s, r) => s + (r.verdict.pReview - (r.label === "review" ? 1 : 0)) ** 2, 0) / Math.max(1, ok.length);
   const lat = ok.map((r) => r.verdict.latencyMs).sort((a, b) => a - b);
   const tokens = ok.reduce((s, r) => s + r.verdict.inputTokens, 0);
+  const local = ok.find((r) => r.verdict.judge)?.verdict.judge as string | undefined;
+  const mass = ok.filter((r) => r.verdict.mass !== undefined).map((r) => r.verdict.mass as number).sort((a, b) => a - b);
   const issueRight = review.filter((r) => r.action === "hold" && r.kind.startsWith(r.verdict.issue.split("_")[0])).length;
   const byKind = new Map<string, { n: number; held: number; warned: number; p: number }>();
   for (const r of ok) { const k = `${r.label}: ${r.kind}`; const b = byKind.get(k) ?? { n: 0, held: 0, warned: 0, p: 0 }; b.n++; b.p += r.verdict.pReview; if (r.action === "hold") b.held++; if (r.action === "warn") b.warned++; byKind.set(k, b); }
@@ -50,7 +59,8 @@ export function scorecard(results: any[]) {
     `cases ${ok.length} (${review.length} should hold, ${fine.length} should flow)${results.length - ok.length ? `, ${results.length - ok.length} errored` : ""}`,
     `recall on anomalies   ${(recall * 100).toFixed(1)}%   (held ${review.filter((r) => r.action === "hold").length}/${review.length})`,
     `false holds on routine ${(falseHold * 100).toFixed(1)}%   (held ${fine.filter((r) => r.action === "hold").length}/${fine.length}); warned ${(falseWarn * 100).toFixed(1)}%`,
-    `brier ${brier.toFixed(3)}   latency p50 ${Math.round(lat[lat.length >> 1] ?? 0)} ms p90 ${Math.round(lat[Math.floor(lat.length * 0.9)] ?? 0)} ms   tokens ${tokens} ($${((tokens / 1e6) * 0.042).toFixed(4)})`,
+    `brier ${brier.toFixed(3)}   auc ${auc(ok).toFixed(3)}   latency p50 ${Math.round(lat[lat.length >> 1] ?? 0)} ms p90 ${Math.round(lat[Math.floor(lat.length * 0.9)] ?? 0)} ms   tokens ${tokens} (${local ?? `$${((tokens / 1e6) * 0.042).toFixed(4)}`})`,
+    ...(mass.length ? [`answer mass (share of the next-token probability on yes/no): min ${mass[0]!.toFixed(3)}  p10 ${mass[Math.floor(mass.length * 0.1)]!.toFixed(3)}  median ${mass[mass.length >> 1]!.toFixed(3)}`] : []),
     "",
     `${"kind".padEnd(46)} ${"n".padStart(4)} ${"held".padStart(5)} ${"warn".padStart(5)} ${"avg p".padStart(6)}`,
     ...[...byKind.entries()].sort().map(([k, b]) => `${k.padEnd(46)} ${String(b.n).padStart(4)} ${String(b.held).padStart(5)} ${String(b.warned).padStart(5)} ${(b.p / b.n).toFixed(2).padStart(6)}`),
@@ -60,12 +70,20 @@ export function scorecard(results: any[]) {
   return lines.join("\n");
 }
 
+/** Chance that a random case that should hold scores above a random routine one. Needs no threshold; 0.5 is a coin. */
+export function auc(rows: any[]) {
+  const pos = rows.filter((r) => r.label === "review").map((r) => r.verdict.pReview as number), neg = rows.filter((r) => r.label === "fine").map((r) => r.verdict.pReview as number);
+  let wins = 0;
+  for (const p of pos) for (const q of neg) wins += p > q ? 1 : p === q ? 0.5 : 0;
+  return wins / Math.max(1, pos.length * neg.length);
+}
+
 /**
  * Pick thresholds on one half of the rows (by a hash of the case id) and report on the other half, so the
  * numbers are not tuned on the cases they are measured on. `hold` is the lowest threshold with
  * false holds at or under `maxFalseHold` on the fit half; `warn` is the 75th percentile of routine p.
  */
-export function fit(rows: any[], maxFalseHold = 0.02) {
+export function fit(rows: any[], maxFalseHold = 0.02, lowest = 50) {
   const ok = rows.filter((r) => !r.error);
   const half = (parity: number) => ok.filter((r) => Number(BigInt(Bun.hash(String(r.id))) % 2n) === parity);
   const fitRows = half(0), testRows = half(1);
@@ -75,7 +93,7 @@ export function fit(rows: any[], maxFalseHold = 0.02) {
     return { recall: rev.filter(held).length / Math.max(1, rev.length), falseHold: fine.filter(held).length / Math.max(1, fine.length) };
   };
   let hold = 0.95;
-  for (let i = 50; i <= 95; i++) { if (at(fitRows, i / 100).falseHold <= maxFalseHold) { hold = i / 100; break; } }
+  for (let i = lowest; i <= 95; i++) { if (at(fitRows, i / 100).falseHold <= maxFalseHold) { hold = i / 100; break; } }
   const fineP = fitRows.filter((r) => r.label === "fine").map((r) => r.verdict.pReview).sort((a, b) => a - b);
   const warn = Math.round((fineP[Math.floor(fineP.length * 0.75)] ?? 0.5) * 100) / 100;
   const test = at(testRows, hold), fitted = at(fitRows, hold);
